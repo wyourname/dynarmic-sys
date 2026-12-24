@@ -37,7 +37,7 @@ dynarmic-sys = { version = "0.2.0" }
 
 ### Related Projects
 
-- **[droidemu-cpu](https://github.com/wyourname/droidemu-cpu)** ([crates.io](https://crates.io/crates/droidemu-cpu)) — A pure-Rust, 3-tier ARM32/Thumb + AArch64 CPU execution engine (fast interpreter + compiled IR + Cranelift JIT) by the same author. Requires no C++/CMake toolchain, supports fine-grained memory/code hooks, single-stepping, and cooperative preemption, and serves as a pure-Rust alternative to Dynarmic/Unicorn.
+- **[droidemu-cpu](https://github.com/wyourname/droidemu-cpu)** ([crates.io](https://crates.io/crates/droidemu-cpu)) — A pure-Rust, 3-tier ARM32/Thumb + AArch64 CPU execution engine (single-step interpreter + cached block interpreter + custom zero-dependency x86-64 JIT) by the same author. Requires no C++/CMake toolchain, supports fine-grained memory/code hooks, single-stepping, and memory-epoch coherence, and serves as a pure-Rust alternative to Dynarmic/Unicorn.
 
 ---
 
@@ -75,7 +75,7 @@ dynarmic-sys = { version = "0.2.0" }
 
 ### 同类型项目推荐
 
-- **[droidemu-cpu](https://github.com/wyourname/droidemu-cpu)**（[crates.io](https://crates.io/crates/droidemu-cpu)）— 同作者开发的纯 Rust 三层架构 ARM32/Thumb + AArch64 CPU 执行引擎（快速解释器 + 编译 IR + Cranelift JIT）。无需 C++/CMake 编译工具链，原生支持细粒度内存/代码 Hook、单步执行与协作式抢占，可作为 Dynarmic / Unicorn 的纯 Rust 替代方案。
+- **[droidemu-cpu](https://github.com/wyourname/droidemu-cpu)**（[crates.io](https://crates.io/crates/droidemu-cpu)）— 同作者开发的纯 Rust 三层架构 ARM32/Thumb + AArch64 CPU 执行引擎（单步解释器 + 缓存块解释器 + 零外部依赖的自研 x86-64 JIT）。无需 C++/CMake 编译工具链，原生支持细粒度内存/代码 Hook、单步执行与内存 epoch 一致性，可作为 Dynarmic / Unicorn 的纯 Rust 替代方案。
 
 ---
 
