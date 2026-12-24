@@ -14,6 +14,24 @@ mod ffi;
 
 pub type DynarmicContext = Arc<DynarmicContextInner>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MemoryAccessType {
+    Read = 0,
+    Write = 1,
+    Fetch = 2,
+}
+
+impl MemoryAccessType {
+    fn from_raw(value: u32) -> Self {
+        match value {
+            1 => Self::Write,
+            2 => Self::Fetch,
+            _ => Self::Read,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DynarmicContextInner {
     inner_context: *mut c_void,
@@ -79,7 +97,9 @@ pub fn dynarmic_colorful_egg() -> String {
 
 struct Metadata<'a> {
     svc_callback: Option<Box<dyn SFHook + 'a>>,
+    code_hook_query: Option<Box<dyn SFHook + 'a>>,
     unmapped_mem_callback: Option<Box<dyn SFHook + 'a>>,
+    mem_callback: Option<Box<dyn SFHook + 'a>>,
     until: u64,
     _memory: *mut c_void,
     _monitor: *mut c_void,
@@ -153,7 +173,9 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
             cur_handle: handle,
             metadata: Arc::new(UnsafeCell::new(Metadata {
                 svc_callback: None,
+                code_hook_query: None,
                 unmapped_mem_callback: None,
+                mem_callback: None,
                 until: 0,
                 _memory: memory,
                 _monitor: monitor,
@@ -211,7 +233,9 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
             cur_handle: handle,
             metadata: Arc::new(UnsafeCell::new(Metadata {
                 svc_callback: None,
+                code_hook_query: None,
                 unmapped_mem_callback: None,
+                mem_callback: None,
                 until: 0,
                 _memory: memory,
                 _monitor: monitor,
@@ -226,15 +250,28 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
     ///
     /// * `pc`: The starting Program Counter address.
     /// * `until`: The address at which to stop execution.
-    pub fn emu_start(&self, pc: u64, until: u64) -> anyhow::Result<()> {
+    /// * `count`: Execution tick budget, checked at basic-block boundaries; zero
+    ///   means no practical quantum limit.
+    pub fn emu_start(&self, pc: u64, until: u64, count: usize) -> anyhow::Result<()> {
         unsafe {
             debug!("[Dynarmic] Starting emulator: pc=0x{:x}", pc);
 
-            (*self.metadata.get()).until = until.saturating_add(4);
+            (*self.metadata.get()).until = until;
 
-            let ret = ffi::dynarmic_emu_start(self.cur_handle, pc);
+            let ret = ffi::dynarmic_emu_start(self.cur_handle, pc, count as u64);
             if ret != 0 {
                 return Err(anyhow!("Failed to start emulator: code={}", ret));
+            }
+            Ok(())
+        }
+    }
+
+    /// Executes exactly one guest instruction from the supplied program counter.
+    pub fn emu_step(&self, pc: u64) -> anyhow::Result<()> {
+        unsafe {
+            let ret = ffi::dynarmic_emu_step(self.cur_handle, pc);
+            if ret != 0 {
+                return Err(anyhow!("Failed to step emulator: code={}", ret));
             }
             Ok(())
         }
@@ -413,9 +450,101 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
         }
     }
 
+    /// Routes accesses that overlap this guest range through memory callbacks.
+    ///
+    /// Dynarmic's page table normally bypasses `UserCallbacks` for mapped RAM.
+    /// Registering a range keeps only the overlapping pages on the callback
+    /// path, while unrelated pages retain the fast page-table path.
+    pub fn add_mem_hook_range(&self, begin: u64, end: u64) -> anyhow::Result<()> {
+        unsafe {
+            let ret = ffi::dynarmic_add_mem_hook_range(self.cur_handle, begin, end);
+            if ret != 0 {
+                return Err(anyhow!(
+                    "Failed to register memory hook range 0x{begin:x}..=0x{end:x}: code={ret}"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Restores the normal page-table path for a previously registered hook range.
+    pub fn remove_mem_hook_range(&self, begin: u64, end: u64) -> anyhow::Result<()> {
+        unsafe {
+            let ret = ffi::dynarmic_remove_mem_hook_range(self.cur_handle, begin, end);
+            if ret != 0 {
+                return Err(anyhow!(
+                    "Failed to unregister memory hook range 0x{begin:x}..=0x{end:x}: code={ret}"
+                ));
+            }
+            Ok(())
+        }
+    }
+
     /// Reads a 64-bit register value (ARM64).
     pub fn reg_read(&self, index: usize) -> anyhow::Result<u64> {
         unsafe { Ok(ffi::reg_read(self.cur_handle, index as u64)) }
+    }
+
+    /// Reads one ARM64 SIMD/FP register as its full 128-bit storage.
+    pub fn reg_read_vector(&self, index: usize) -> anyhow::Result<[u64; 2]> {
+        let mut value = [0u64; 2];
+        unsafe {
+            let ret = ffi::reg_read_vector(self.cur_handle, index as u64, value.as_mut_ptr());
+            if ret != 0 {
+                return Err(anyhow!(
+                    "Failed to read vector register {}: code={}",
+                    index,
+                    ret
+                ));
+            }
+        }
+        Ok(value)
+    }
+
+    /// Writes one ARM64 SIMD/FP register as its full 128-bit storage.
+    pub fn reg_write_vector(&self, index: usize, mut value: [u64; 2]) -> anyhow::Result<()> {
+        unsafe {
+            let ret = ffi::reg_write_vector(self.cur_handle, index as u64, value.as_mut_ptr());
+            if ret != 0 {
+                return Err(anyhow!(
+                    "Failed to write vector register {}: code={}",
+                    index,
+                    ret
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one ARM32 VFP/NEON 32-bit extension register.
+    pub fn reg_read_ext_reg(&self, index: usize) -> anyhow::Result<u32> {
+        let mut value = 0u32;
+        unsafe {
+            let ret = ffi::reg_read_ext_reg(self.cur_handle, index as u64, &mut value);
+            if ret != 0 {
+                return Err(anyhow!(
+                    "Failed to read extension register {}: code={}",
+                    index,
+                    ret
+                ));
+            }
+        }
+        Ok(value)
+    }
+
+    /// Writes one ARM32 VFP/NEON 32-bit extension register.
+    pub fn reg_write_ext_reg(&self, index: usize, value: u32) -> anyhow::Result<()> {
+        unsafe {
+            let ret = ffi::reg_write_ext_reg(self.cur_handle, index as u64, value);
+            if ret != 0 {
+                return Err(anyhow!(
+                    "Failed to write extension register {}: code={}",
+                    index,
+                    ret
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Reads the Link Register (X30 in ARM64).
@@ -647,6 +776,20 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
         }
     }
 
+    /// Invalidates translated blocks overlapping a guest address range.
+    pub fn invalidate_cache_range(&self, addr: u64, size: usize) {
+        unsafe {
+            ffi::dynarmic_invalidate_cache_range(self.cur_handle, addr, size as u64);
+        }
+    }
+
+    /// Clears all translated blocks while preserving architectural state.
+    pub fn clear_cache(&self) {
+        unsafe {
+            ffi::dynarmic_clear_cache(self.cur_handle);
+        }
+    }
+
     /// Sets a callback for SVC (Supervisor Call) instructions.
     ///
     /// The callback receives the emulator instance, the SWI number, the end address, and the current PC.
@@ -689,12 +832,47 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
         }
     }
 
+    /// Installs an AArch64 translation-time query used to synthesize sparse
+    /// code-hook traps without modifying guest memory.
+    pub fn set_code_hook_query<F: 'a>(&self, callback: F)
+    where
+        F: FnMut(u64) -> bool + Send + Sync,
+    {
+        unsafe {
+            let mut cb = Box::new(DyHook {
+                callback,
+                dy: self.clone(),
+            });
+            let user_data = cb.as_mut() as *mut _ as *const c_void;
+
+            extern "C" fn code_hook_query_wrapper<T: Clone + Send + Sync, F>(
+                addr: u64,
+                user_data: *const c_void,
+            ) -> bool
+            where
+                F: FnMut(u64) -> bool + Send + Sync,
+            {
+                unsafe {
+                    let cb = &mut *(user_data as *mut DyHook<T, F>);
+                    (cb.callback)(addr)
+                }
+            }
+
+            ffi::dynarmic_set_code_hook_query(
+                self.cur_handle,
+                code_hook_query_wrapper::<T, F>,
+                user_data,
+            );
+            (*self.metadata.get()).code_hook_query = Some(cb);
+        }
+    }
+
     /// Sets a callback for unmapped memory accesses.
     ///
     /// The callback should return `true` if the access was handled, `false` otherwise.
     pub fn set_unmapped_mem_callback<F: 'a>(&self, callback: F)
     where
-        F: FnMut(&Dynarmic<T>, u64, usize, u64) -> bool + Send + Sync,
+        F: FnMut(&Dynarmic<T>, u64, usize, u64, MemoryAccessType) -> bool,
     {
         debug!("[Dynarmic] Setting unmapped memory callback");
         unsafe {
@@ -708,15 +886,22 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
                 addr: u64,
                 size: usize,
                 value: u64,
+                access_type: u32,
                 user_data: *const c_void,
             ) -> bool
             where
-                F: FnMut(&Dynarmic<T>, u64, usize, u64) -> bool + Send + Sync,
+                F: FnMut(&Dynarmic<T>, u64, usize, u64, MemoryAccessType) -> bool,
             {
                 unsafe {
                     let cb = &mut *(user_data as *mut DyHook<T, F>);
                     let dynarmic = &cb.dy;
-                    (cb.callback)(dynarmic, addr, size, value)
+                    (cb.callback)(
+                        dynarmic,
+                        addr,
+                        size,
+                        value,
+                        MemoryAccessType::from_raw(access_type),
+                    )
                 }
             }
 
@@ -729,6 +914,57 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
         }
     }
 
+    /// Sets a callback for successful mapped memory accesses.
+    pub fn set_mem_callback<F: 'a>(&self, callback: F)
+    where
+        F: FnMut(&Dynarmic<T>, u64, usize, u64, MemoryAccessType) -> bool,
+    {
+        unsafe {
+            let mut cb = Box::new(DyHook {
+                callback,
+                dy: self.clone(),
+            });
+            let user_data = cb.as_mut() as *mut _ as *const c_void;
+
+            extern "C" fn mem_callback_wrapper<T: Clone + Send + Sync, F>(
+                addr: u64,
+                size: usize,
+                value: u64,
+                access_type: u32,
+                user_data: *const c_void,
+            ) -> bool
+            where
+                F: FnMut(&Dynarmic<T>, u64, usize, u64, MemoryAccessType) -> bool,
+            {
+                unsafe {
+                    let cb = &mut *(user_data as *mut DyHook<T, F>);
+                    (cb.callback)(
+                        &cb.dy,
+                        addr,
+                        size,
+                        value,
+                        MemoryAccessType::from_raw(access_type),
+                    )
+                }
+            }
+
+            ffi::dynarmic_set_mem_callback(
+                self.cur_handle,
+                mem_callback_wrapper::<T, F>,
+                user_data,
+            );
+            (*self.metadata.get()).mem_callback = Some(cb);
+        }
+    }
+
+    /// Removes the mapped-memory callback without replacing it with a no-op trampoline.
+    pub fn clear_mem_callback(&self) {
+        unsafe {
+            ffi::dynarmic_clear_mem_callback(self.cur_handle);
+            drop((*self.metadata.get()).mem_callback.take());
+        }
+    }
+
     /// Clears and removes all active callbacks.
     pub fn destroy_callback(&self) {
         unsafe {
@@ -737,6 +973,7 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
                 _: u64,
                 _: usize,
                 _: u64,
+                _: u32,
                 _: *const c_void,
             ) -> bool {
                 false
@@ -753,6 +990,9 @@ impl<'a, T: Clone + Send + Sync> Dynarmic<'a, T> {
             );
             let callback = (*self.metadata.get()).unmapped_mem_callback.take();
             drop(callback);
+
+            ffi::dynarmic_clear_mem_callback(self.cur_handle);
+            drop((*self.metadata.get()).mem_callback.take());
         }
     }
 }

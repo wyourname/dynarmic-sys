@@ -50,11 +50,41 @@ extern "C" {
         user_data: *const c_void,
     );
 
-    pub fn dynarmic_set_unmapped_mem_callback(
+    pub fn dynarmic_set_code_hook_query(
         dynarmic: *mut c_void,
-        cb: extern "C" fn(addr: u64, size: usize, value: u64, user_data: *const c_void) -> bool,
+        cb: extern "C" fn(addr: u64, user_data: *const c_void) -> bool,
         user_data: *const c_void,
     );
+
+    pub fn dynarmic_set_unmapped_mem_callback(
+        dynarmic: *mut c_void,
+        cb: extern "C" fn(
+            addr: u64,
+            size: usize,
+            value: u64,
+            access_type: u32,
+            user_data: *const c_void,
+        ) -> bool,
+        user_data: *const c_void,
+    );
+
+    pub fn dynarmic_set_mem_callback(
+        dynarmic: *mut c_void,
+        cb: extern "C" fn(
+            addr: u64,
+            size: usize,
+            value: u64,
+            access_type: u32,
+            user_data: *const c_void,
+        ) -> bool,
+        user_data: *const c_void,
+    );
+
+    pub fn dynarmic_clear_mem_callback(dynarmic: *mut c_void);
+
+    pub fn dynarmic_add_mem_hook_range(dynarmic: *mut c_void, begin: u64, end: u64) -> i32;
+
+    pub fn dynarmic_remove_mem_hook_range(dynarmic: *mut c_void, begin: u64, end: u64) -> i32;
 
     pub fn dynarmic_munmap(dynarmic: *mut c_void, address: u64, size: u64) -> i32;
 
@@ -84,6 +114,10 @@ extern "C" {
         size: usize,
     ) -> i32;
 
+    pub fn dynarmic_invalidate_cache_range(dynarmic: *mut c_void, address: u64, size: u64);
+
+    pub fn dynarmic_clear_cache(dynarmic: *mut c_void);
+
     pub fn reg_read_pc(dynarmic: *mut c_void) -> u64;
 
     pub fn reg_write_pc(dynarmic: *mut c_void, value: u64) -> i32;
@@ -104,11 +138,13 @@ extern "C" {
 
     pub fn reg_read_tpidrr0_el0(dynarmic: *mut c_void) -> u64;
 
-    #[allow(dead_code)]
     pub fn reg_write_vector(dynarmic: *mut c_void, index: u64, array: *mut u64) -> i32;
 
-    #[allow(dead_code)]
     pub fn reg_read_vector(dynarmic: *mut c_void, index: u64, array: *mut u64) -> i32;
+
+    pub fn reg_write_ext_reg(dynarmic: *mut c_void, index: u64, value: u32) -> i32;
+
+    pub fn reg_read_ext_reg(dynarmic: *mut c_void, index: u64, value: *mut u32) -> i32;
 
     pub fn reg_write(dynarmic: *mut c_void, index: u64, value: u64) -> i32;
 
@@ -121,7 +157,9 @@ extern "C" {
     pub fn reg_write_c13_c0_3(dynarmic: *mut c_void, value: u32) -> i32;
     pub fn reg_read_c13_c0_3(dynarmic: *mut c_void) -> u32;
 
-    pub fn dynarmic_emu_start(dynarmic: *mut c_void, pc: u64) -> i32;
+    pub fn dynarmic_emu_start(dynarmic: *mut c_void, pc: u64, count: u64) -> i32;
+
+    pub fn dynarmic_emu_step(dynarmic: *mut c_void, pc: u64) -> i32;
 
     pub fn dynarmic_emu_stop(dynarmic: *mut c_void) -> i32;
 

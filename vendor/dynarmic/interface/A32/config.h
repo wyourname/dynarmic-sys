@@ -168,6 +168,14 @@ struct UserConfig {
     /// same integer and update the pointer attribute pair atomically.
     /// If the configured value is 3, all pointers will be forcefully aligned to 8 bytes.
     int page_table_pointer_mask_bits = 0;
+    /// Optional attribute mask that must be present in a page-table entry before
+    /// direct reads are emitted. A zero mask keeps the traditional pointer-only
+    /// page-table contract.
+    uintptr_t page_table_readable_mask = 0;
+    /// Optional attribute mask that must be present in a page-table entry before
+    /// direct writes are emitted. Attribute bits must be covered by
+    /// page_table_pointer_mask_bits.
+    uintptr_t page_table_writable_mask = 0;
     /// Determines if we should detect memory accesses via page_table that straddle are
     /// misaligned. Accesses that straddle page boundaries will fallback to the relevant
     /// memory callback.

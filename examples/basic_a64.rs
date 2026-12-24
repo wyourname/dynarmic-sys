@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
     println!("Starting emulation at 0x{:x}...", code_addr);
 
     // Run until the end of the code block
-    emu.emu_start(code_addr, code_addr + code.len() as u64)?;
+    emu.emu_start(code_addr, code_addr + code.len() as u64, 0)?;
 
     let x0 = emu.reg_read(0)?;
     println!("Emulation finished. X0 = {}", x0);

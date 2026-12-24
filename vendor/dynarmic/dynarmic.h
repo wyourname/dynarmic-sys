@@ -23,7 +23,9 @@ using addr = u64;
 #define DYN_PAGE_BITS 12 // 4k
 #define DYN_PAGE_SIZE (1ULL << DYN_PAGE_BITS)
 #define DYN_PAGE_MASK (DYN_PAGE_SIZE-1)
+#define UC_PROT_READ 1
 #define UC_PROT_WRITE 2
+#define UC_PROT_EXEC 4
 
 typedef struct memory_page {
     void *addr;
@@ -58,7 +60,8 @@ typedef struct context32 {
 using cb_interpreter_fallback = void(*)(addr vaddr, usize num_instructions, void* user_data);
 using cb_call_svc =             void(*)(u32 swi, void* user_data);
 using cb_exception_raised =     void(*)(addr pc, u32 exception, void* user_data);
-using cb_mem_hook =             bool(*)(u64 addr, usize size, u64 value, void* user_data);
+using cb_mem_hook =             bool(*)(u64 addr, usize size, u64 value, u32 access_type, void* user_data);
+using cb_code_hook_query =      bool(*)(u64 addr, void* user_data);
 
 struct dynarmic;
 
@@ -105,8 +108,13 @@ FQL u64 dynarmic_get_cache_size(dynarmic* dynarmic);
 FQL void dynarmic_destroy(dynarmic *dynarmic);
 
 FQL void dynarmic_set_svc_callback(dynarmic *dynarmic, cb_call_svc cb, void* user_data);
+FQL void dynarmic_set_code_hook_query(dynarmic *dynarmic, cb_code_hook_query cb, void* user_data);
 
 FQL void dynarmic_set_unmapped_mem_callback(dynarmic *dynarmic, cb_mem_hook cb, void* user_data);
+FQL void dynarmic_set_mem_callback(dynarmic *dynarmic, cb_mem_hook cb, void* user_data);
+FQL void dynarmic_clear_mem_callback(dynarmic *dynarmic);
+FQL int dynarmic_add_mem_hook_range(dynarmic *dynarmic, u64 begin, u64 end);
+FQL int dynarmic_remove_mem_hook_range(dynarmic *dynarmic, u64 begin, u64 end);
 
 FQL int dynarmic_munmap(dynarmic* dynarmic, u64 address, u64 size);
 
@@ -119,6 +127,9 @@ FQL int dynarmic_mem_protect(dynarmic* dynarmic, u64 address, u64 size, int perm
 FQL int dynarmic_mem_write(dynarmic* dynarmic, u64 address, char* data, usize size);
 
 FQL int dynarmic_mem_read(dynarmic* dynarmic, u64 address, char* bytes, usize size);
+
+FQL void dynarmic_invalidate_cache_range(dynarmic* dynarmic, u64 address, u64 size);
+FQL void dynarmic_clear_cache(dynarmic* dynarmic);
 
 // A64 Registers
 FQL u64 reg_read_pc(dynarmic* dynarmic);
@@ -145,6 +156,10 @@ FQL int reg_write_vector(dynarmic* dynarmic, u64 index, u64* array);
 
 FQL int reg_read_vector(dynarmic* dynarmic, u64 index, u64* array);
 
+FQL int reg_write_ext_reg(dynarmic* dynarmic, u64 index, u32 value);
+
+FQL int reg_read_ext_reg(dynarmic* dynarmic, u64 index, u32* value);
+
 FQL int reg_write(dynarmic* dynarmic, u64 index, u64 value);
 
 FQL u64 reg_read(dynarmic* dynarmic, u64 index);
@@ -157,7 +172,8 @@ FQL u32 reg_read_cpsr(dynarmic* dynarmic);
 FQL int reg_write_c13_c0_3(dynarmic* dynarmic, u32 value); // TPIDRURO
 FQL u32 reg_read_c13_c0_3(dynarmic* dynarmic);
 
-FQL int dynarmic_emu_start(dynarmic* dynarmic, u64 pc);
+FQL int dynarmic_emu_start(dynarmic* dynarmic, u64 pc, u64 count);
+FQL int dynarmic_emu_step(dynarmic* dynarmic, u64 pc);
 
 FQL int dynarmic_emu_stop(dynarmic* dynarmic);
 

@@ -4,8 +4,10 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <variant>
 #include <vector>
+#include <deque>
 #include <algorithm>
 #include <cstring>
 
@@ -34,10 +36,35 @@
 // #define LOG_DEBUG(fmt, ...) { fprintf(stderr, fmt, ##__VA_ARGS__); fflush(stderr); }
 #define LOG_DEBUG(fmt, ...)
 
+static constexpr uintptr_t PAGE_TABLE_READABLE = UC_PROT_READ;
+static constexpr uintptr_t PAGE_TABLE_WRITABLE = UC_PROT_WRITE;
+static constexpr uintptr_t PAGE_TABLE_EXECUTABLE = UC_PROT_EXEC;
+static constexpr uintptr_t PAGE_TABLE_ATTRIBUTE_MASK =
+        PAGE_TABLE_READABLE | PAGE_TABLE_WRITABLE | PAGE_TABLE_EXECUTABLE;
+static constexpr int PAGE_TABLE_POINTER_MASK_BITS = 3;
+static constexpr u32 A64_CODE_HOOK_SVC = 0xD41FFFE1; // svc #0xffff
+
+static_assert(PAGE_TABLE_ATTRIBUTE_MASK < (uintptr_t{1} << PAGE_TABLE_POINTER_MASK_BITS));
+
+static inline uintptr_t page_table_entry_value(void *entry) {
+    return reinterpret_cast<uintptr_t>(entry);
+}
+
+static inline uintptr_t page_table_pointer_value(void *entry) {
+    return page_table_entry_value(entry) & ~PAGE_TABLE_ATTRIBUTE_MASK;
+}
+
+static inline bool page_table_entry_allows(void *entry, int required_perms) {
+    const uintptr_t required = static_cast<uintptr_t>(required_perms) & PAGE_TABLE_ATTRIBUTE_MASK;
+    return required == static_cast<uintptr_t>(required_perms) &&
+           entry && (page_table_entry_value(entry) & required) == required;
+}
+
 static inline char *get_memory_page(khash_t(memory) *memory, u64 vaddr, size_t num_page_table_entries, void **page_table) {
     u64 idx = vaddr >> DYN_PAGE_BITS;
     if(page_table && idx < num_page_table_entries && page_table[idx]) {
-        return (char *)((uintptr_t)page_table[idx] + (vaddr & ~DYN_PAGE_MASK));
+        return reinterpret_cast<char *>(
+            page_table_pointer_value(page_table[idx]) + (vaddr & ~DYN_PAGE_MASK));
     }
     u64 base = vaddr & ~DYN_PAGE_MASK;
     khiter_t k = kh_get(memory, memory, base);
@@ -53,40 +80,152 @@ static inline void *get_memory(khash_t(memory) *memory, u64 vaddr, size_t num_pa
     return page ? &page[vaddr & DYN_PAGE_MASK] : nullptr;
 }
 
+static inline void *get_memory_for_access(
+        khash_t(memory) *memory,
+        u64 vaddr,
+        size_t size,
+        int required_perms,
+        size_t num_page_table_entries,
+        void **page_table) {
+    if (size == 0 || vaddr > UINT64_MAX - (size - 1)) return nullptr;
+    const u64 last = vaddr + size - 1;
+
+    if ((vaddr & ~DYN_PAGE_MASK) == (last & ~DYN_PAGE_MASK)) {
+        const u64 idx = vaddr >> DYN_PAGE_BITS;
+        if (page_table && idx < num_page_table_entries &&
+            page_table_entry_allows(page_table[idx], required_perms)) {
+            return reinterpret_cast<void *>(page_table_pointer_value(page_table[idx]) + vaddr);
+        }
+    }
+
+    for (u64 page_addr = vaddr & ~DYN_PAGE_MASK;; page_addr += DYN_PAGE_SIZE) {
+        khiter_t k = kh_get(memory, memory, page_addr);
+        if (k == kh_end(memory)) return nullptr;
+        t_memory_page page = kh_value(memory, k);
+        if ((page->perms & required_perms) != required_perms) return nullptr;
+        if (page_addr == (last & ~DYN_PAGE_MASK)) break;
+        if (page_addr > UINT64_MAX - DYN_PAGE_SIZE) return nullptr;
+    }
+    khiter_t first = kh_get(memory, memory, vaddr & ~DYN_PAGE_MASK);
+    t_memory_page page = kh_value(memory, first);
+    return &static_cast<char*>(page->addr)[vaddr & DYN_PAGE_MASK];
+}
+
+// Host-side writes are overwhelmingly data writes (JNI return buffers,
+// errno cells, FILE cursors, and so on).  Dynarmic only needs to invalidate
+// translated code when a write overlaps a page that can actually be fetched
+// as instructions.  Keeping this check here preserves self-modifying-code
+// semantics while avoiding an interval-set update for every ordinary data
+// write.
+static inline bool write_overlaps_executable_page(
+        khash_t(memory) *memory,
+        u64 address,
+        usize size,
+        size_t num_page_table_entries,
+        void **page_table) {
+    if (size == 0 || address > UINT64_MAX - (size - 1)) return true;
+    const u64 last = address + size - 1;
+    for (u64 page_addr = address & ~DYN_PAGE_MASK;; page_addr += DYN_PAGE_SIZE) {
+        const u64 index = page_addr >> DYN_PAGE_BITS;
+        if (page_table && index < num_page_table_entries && page_table[index]) {
+            if (page_table_entry_value(page_table[index]) & PAGE_TABLE_EXECUTABLE) return true;
+        } else {
+            const khiter_t k = kh_get(memory, memory, page_addr);
+            if (k == kh_end(memory)) {
+                // The write path will report the unmapped page below; be
+                // conservative if the map is concurrently being changed.
+                return true;
+            }
+            const t_memory_page page = kh_value(memory, k);
+            if (page->perms & UC_PROT_EXEC) return true;
+        }
+        if (page_addr == (last & ~DYN_PAGE_MASK)) break;
+        if (page_addr > UINT64_MAX - DYN_PAGE_SIZE) return true;
+    }
+    return false;
+}
+
 class DynarmicCallbacks64 final : public Dynarmic::A64::UserCallbacks {
 public:
     explicit DynarmicCallbacks64(khash_t(memory) *memory)
             : memory{memory} {}
 
+    template<typename T>
+    T *GetMemoryForAccess(u64 vaddr, int required_perms) {
+        return static_cast<T *>(get_memory_for_access(
+            memory, vaddr, sizeof(T), required_perms, num_page_table_entries, page_table));
+    }
+
     bool IsReadOnlyMemory(u64 vaddr) override { return false; }
     std::optional<std::uint32_t> MemoryReadCode(u64 vaddr) override {
-        u32 *dest = (u32 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if (dest) return *dest;
+        u32 *dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_EXEC);
+        if (dest) {
+            notify_memory(vaddr, 4, 0, 2);
+            if (code_hook_query && code_hook_query(vaddr, code_hook_user_data)) {
+                return A64_CODE_HOOK_SVC;
+            }
+            return *dest;
+        }
+        if (cpu && cpu->GetPC() == vaddr && unmapped_mem_callback &&
+            unmapped_mem_callback(vaddr, 0, 0, 2, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_EXEC);
+            if (dest) {
+                notify_memory(vaddr, 4, 0, 2);
+                if (code_hook_query && code_hook_query(vaddr, code_hook_user_data)) {
+                    return A64_CODE_HOOK_SVC;
+                }
+                return *dest;
+            }
+        }
         return std::nullopt;
     }
 
     u8 MemoryRead8(u64 vaddr) override {
-        u8 *dest = (u8 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) return dest[0];
-        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 1, 0, unmapped_mem_user_data)) {
-            dest = (u8 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
+        u8 *dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_READ);
+        if(dest) {
+            notify_memory(vaddr, 1, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 1, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_READ);
             if (dest) return dest[0];
         }
         return 0;
     }
     u16 MemoryRead16(u64 vaddr) override {
-        u16 *dest = (u16 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) return dest[0];
+        u16 *dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_READ);
+        if(dest) {
+            notify_memory(vaddr, 2, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 2, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_READ);
+            if (dest) return dest[0];
+        }
         return 0;
     }
     u32 MemoryRead32(u64 vaddr) override {
-        u32 *dest = (u32 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) return dest[0];
+        u32 *dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_READ);
+        if(dest) {
+            notify_memory(vaddr, 4, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 4, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_READ);
+            if (dest) return dest[0];
+        }
         return 0;
     }
     u64 MemoryRead64(u64 vaddr) override {
-        u64 *dest = (u64 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) return dest[0];
+        u64 *dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_READ);
+        if(dest) {
+            notify_memory(vaddr, 8, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 8, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_READ);
+            if (dest) return dest[0];
+        }
         return 0;
     }
     Dynarmic::A64::Vector MemoryRead128(u64 vaddr) override {
@@ -94,31 +233,115 @@ public:
     }
 
     void MemoryWrite8(u64 vaddr, u8 value) override {
-        u8 *dest = (u8 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) { dest[0] = value; return; }
+        u8 *dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_WRITE);
+        if(dest) {
+            notify_memory(vaddr, 1, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 1, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
     }
     void MemoryWrite16(u64 vaddr, u16 value) override {
-        u16 *dest = (u16 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) { dest[0] = value; return; }
+        u16 *dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_WRITE);
+        if(dest) {
+            notify_memory(vaddr, 2, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 2, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
     }
     void MemoryWrite32(u64 vaddr, u32 value) override {
-        u32 *dest = (u32 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) { dest[0] = value; return; }
+        u32 *dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_WRITE);
+        if(dest) {
+            notify_memory(vaddr, 4, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 4, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
     }
     void MemoryWrite64(u64 vaddr, u64 value) override {
-        u64 *dest = (u64 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) { dest[0] = value; return; }
+        u64 *dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_WRITE);
+        if(dest) {
+            notify_memory(vaddr, 8, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 8, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
     }
     void MemoryWrite128(u64 vaddr, Dynarmic::A64::Vector value) override {
         MemoryWrite64(vaddr, value[0]);
         MemoryWrite64(vaddr + 8, value[1]);
     }
 
-    bool MemoryWriteExclusive8(u64 vaddr, std::uint8_t value, std::uint8_t expected) override { MemoryWrite8(vaddr, value); return true; }
-    bool MemoryWriteExclusive16(u64 vaddr, std::uint16_t value, std::uint16_t expected) override { MemoryWrite16(vaddr, value); return true; }
-    bool MemoryWriteExclusive32(u64 vaddr, std::uint32_t value, std::uint32_t expected) override { MemoryWrite32(vaddr, value); return true; }
-    bool MemoryWriteExclusive64(u64 vaddr, std::uint64_t value, std::uint64_t expected) override { MemoryWrite64(vaddr, value); return true; }
-    bool MemoryWriteExclusive128(u64 vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector expected) override { MemoryWrite128(vaddr, value); return true; }
+    template<typename T>
+    bool WriteExclusive(u64 vaddr, T value, T expected) {
+        static_assert(std::is_integral_v<T> && sizeof(T) <= sizeof(u64));
+
+        auto commit = [&](T *dest) {
+            T current;
+            std::memcpy(&current, dest, sizeof(current));
+            if (current != expected) return false;
+            notify_memory(vaddr, sizeof(T), static_cast<u64>(value), 1);
+            std::memcpy(dest, &value, sizeof(value));
+            return true;
+        };
+
+        if (T *dest = GetMemoryForAccess<T>(vaddr, UC_PROT_WRITE)) {
+            return commit(dest);
+        }
+        if (unmapped_mem_callback &&
+            unmapped_mem_callback(vaddr, sizeof(T), static_cast<u64>(value), 1, unmapped_mem_user_data)) {
+            if (T *dest = GetMemoryForAccess<T>(vaddr, UC_PROT_WRITE)) {
+                return commit(dest);
+            }
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive8(u64 vaddr, std::uint8_t value, std::uint8_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive16(u64 vaddr, std::uint16_t value, std::uint16_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive32(u64 vaddr, std::uint32_t value, std::uint32_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive64(u64 vaddr, std::uint64_t value, std::uint64_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive128(u64 vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector expected) override {
+        auto commit = [&](Dynarmic::A64::Vector *dest) {
+            Dynarmic::A64::Vector current;
+            std::memcpy(&current, dest, sizeof(current));
+            if (current != expected) return false;
+            MemoryWrite128(vaddr, value);
+            return true;
+        };
+
+        if (auto *dest = GetMemoryForAccess<Dynarmic::A64::Vector>(vaddr, UC_PROT_WRITE)) {
+            return commit(dest);
+        }
+        if (unmapped_mem_callback &&
+            unmapped_mem_callback(vaddr, sizeof(value), value[0], 1, unmapped_mem_user_data)) {
+            if (auto *dest = GetMemoryForAccess<Dynarmic::A64::Vector>(vaddr, UC_PROT_WRITE)) {
+                return commit(dest);
+            }
+        }
+        return false;
+    }
 
     void InterpreterFallback(u64 pc, std::size_t num_instructions) override { cpu->HaltExecution(); }
     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) override { 
@@ -131,8 +354,17 @@ public:
         cpu->HaltExecution();
     }
 
-    void AddTicks(u64 ticks) override {}
-    u64 GetTicksRemaining() override { return 0x10000000000ULL; }
+    void AddTicks(u64 ticks) override {
+        ticks_remaining = ticks >= ticks_remaining ? 0 : ticks_remaining - ticks;
+    }
+    u64 GetTicksRemaining() override { return ticks_remaining; }
+
+    void notify_memory(u64 vaddr, usize size, u64 value, u32 access_type) {
+        if (mem_callback) {
+            mem_callback(vaddr, size, value, access_type, mem_user_data);
+        }
+    }
+
     u64 GetCNTPCT() override { return 0x10000000000ULL; }
 
     u64 tpidrro_el0 = 0;
@@ -143,8 +375,13 @@ public:
     Dynarmic::A64::Jit *cpu = nullptr;
     cb_call_svc svc_callback = nullptr;
     void* svc_user_data = nullptr;
+    cb_code_hook_query code_hook_query = nullptr;
+    void* code_hook_user_data = nullptr;
     cb_mem_hook unmapped_mem_callback = nullptr;
     void* unmapped_mem_user_data = nullptr;
+    cb_mem_hook mem_callback = nullptr;
+    void* mem_user_data = nullptr;
+    u64 ticks_remaining = 0x10000000000ULL;
 
     ~DynarmicCallbacks64() override = default;
 };
@@ -154,34 +391,164 @@ public:
     explicit DynarmicCallbacks32(khash_t(memory) *memory)
             : memory{memory} {}
 
+    template<typename T>
+    T *GetMemoryForAccess(u32 vaddr, int required_perms) {
+        return static_cast<T *>(get_memory_for_access(
+            memory, vaddr, sizeof(T), required_perms, num_page_table_entries, page_table));
+    }
+
     std::optional<std::uint32_t> MemoryReadCode(u32 vaddr) override {
-        u32 *dest = (u32 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if (dest) return *dest;
+        u32 *dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_EXEC);
+        if (dest) {
+            notify_memory(vaddr, 4, 0, 2);
+            return *dest;
+        }
+        if (cpu && cpu->Regs()[15] == vaddr && unmapped_mem_callback &&
+            unmapped_mem_callback(vaddr, 0, 0, 2, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_EXEC);
+            if (dest) {
+                notify_memory(vaddr, 4, 0, 2);
+                return *dest;
+            }
+        }
         return std::nullopt;
     }
 
     u8 MemoryRead8(u32 vaddr) override {
-        u8 *dest = (u8 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
-        if(dest) return dest[0];
-        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 1, 0, unmapped_mem_user_data)) {
-            dest = (u8 *) get_memory(memory, vaddr, num_page_table_entries, page_table);
+        u8 *dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_READ);
+        if(dest) {
+            notify_memory(vaddr, 1, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 1, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_READ);
             if (dest) return dest[0];
         }
         return 0;
     }
-    u16 MemoryRead16(u32 vaddr) override { u16 *dest = (u16 *) get_memory(memory, vaddr, num_page_table_entries, page_table); return dest ? dest[0] : 0; }
-    u32 MemoryRead32(u32 vaddr) override { u32 *dest = (u32 *) get_memory(memory, vaddr, num_page_table_entries, page_table); return dest ? dest[0] : 0; }
-    u64 MemoryRead64(u32 vaddr) override { u64 *dest = (u64 *) get_memory(memory, vaddr, num_page_table_entries, page_table); return dest ? dest[0] : 0; }
+    u16 MemoryRead16(u32 vaddr) override {
+        u16 *dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_READ);
+        if (dest) {
+            notify_memory(vaddr, 2, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 2, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_READ);
+            if (dest) return dest[0];
+        }
+        return 0;
+    }
+    u32 MemoryRead32(u32 vaddr) override {
+        u32 *dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_READ);
+        if (dest) {
+            notify_memory(vaddr, 4, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 4, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_READ);
+            if (dest) return dest[0];
+        }
+        return 0;
+    }
+    u64 MemoryRead64(u32 vaddr) override {
+        u64 *dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_READ);
+        if (dest) {
+            notify_memory(vaddr, 8, 0, 0);
+            return dest[0];
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 8, 0, 0, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_READ);
+            if (dest) return dest[0];
+        }
+        return 0;
+    }
 
-    void MemoryWrite8(u32 vaddr, u8 value) override { u8 *dest = (u8 *) get_memory(memory, vaddr, num_page_table_entries, page_table); if(dest) dest[0] = value; }
-    void MemoryWrite16(u32 vaddr, u16 value) override { u16 *dest = (u16 *) get_memory(memory, vaddr, num_page_table_entries, page_table); if(dest) dest[0] = value; }
-    void MemoryWrite32(u32 vaddr, u32 value) override { u32 *dest = (u32 *) get_memory(memory, vaddr, num_page_table_entries, page_table); if(dest) dest[0] = value; }
-    void MemoryWrite64(u32 vaddr, u64 value) override { u64 *dest = (u64 *) get_memory(memory, vaddr, num_page_table_entries, page_table); if(dest) dest[0] = value; }
+    void MemoryWrite8(u32 vaddr, u8 value) override {
+        u8 *dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_WRITE);
+        if (dest) {
+            notify_memory(vaddr, 1, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 1, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u8>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
+    }
+    void MemoryWrite16(u32 vaddr, u16 value) override {
+        u16 *dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_WRITE);
+        if (dest) {
+            notify_memory(vaddr, 2, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 2, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u16>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
+    }
+    void MemoryWrite32(u32 vaddr, u32 value) override {
+        u32 *dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_WRITE);
+        if (dest) {
+            notify_memory(vaddr, 4, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 4, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u32>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
+    }
+    void MemoryWrite64(u32 vaddr, u64 value) override {
+        u64 *dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_WRITE);
+        if (dest) {
+            notify_memory(vaddr, 8, value, 1);
+            dest[0] = value;
+            return;
+        }
+        if (unmapped_mem_callback && unmapped_mem_callback(vaddr, 8, value, 1, unmapped_mem_user_data)) {
+            dest = GetMemoryForAccess<u64>(vaddr, UC_PROT_WRITE);
+            if (dest) dest[0] = value;
+        }
+    }
 
-    bool MemoryWriteExclusive8(u32 vaddr, std::uint8_t value, std::uint8_t expected) override { MemoryWrite8(vaddr, value); return true; }
-    bool MemoryWriteExclusive16(u32 vaddr, std::uint16_t value, std::uint16_t expected) override { MemoryWrite16(vaddr, value); return true; }
-    bool MemoryWriteExclusive32(u32 vaddr, std::uint32_t value, std::uint32_t expected) override { MemoryWrite32(vaddr, value); return true; }
-    bool MemoryWriteExclusive64(u32 vaddr, std::uint64_t value, std::uint64_t expected) override { MemoryWrite64(vaddr, value); return true; }
+    template<typename T>
+    bool WriteExclusive(u32 vaddr, T value, T expected) {
+        static_assert(std::is_integral_v<T> && sizeof(T) <= sizeof(u64));
+
+        auto commit = [&](T *dest) {
+            T current;
+            std::memcpy(&current, dest, sizeof(current));
+            if (current != expected) return false;
+            notify_memory(vaddr, sizeof(T), static_cast<u64>(value), 1);
+            std::memcpy(dest, &value, sizeof(value));
+            return true;
+        };
+
+        if (T *dest = GetMemoryForAccess<T>(vaddr, UC_PROT_WRITE)) {
+            return commit(dest);
+        }
+        if (unmapped_mem_callback &&
+            unmapped_mem_callback(vaddr, sizeof(T), static_cast<u64>(value), 1, unmapped_mem_user_data)) {
+            if (T *dest = GetMemoryForAccess<T>(vaddr, UC_PROT_WRITE)) {
+                return commit(dest);
+            }
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive8(u32 vaddr, std::uint8_t value, std::uint8_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive16(u32 vaddr, std::uint16_t value, std::uint16_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive32(u32 vaddr, std::uint32_t value, std::uint32_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
+    bool MemoryWriteExclusive64(u32 vaddr, std::uint64_t value, std::uint64_t expected) override {
+        return WriteExclusive(vaddr, value, expected);
+    }
 
     void InterpreterFallback(u32 pc, std::size_t num_instructions) override { cpu->HaltExecution(); }
     void ExceptionRaised(u32 pc, Dynarmic::A32::Exception exception) override { 
@@ -194,8 +561,16 @@ public:
         cpu->HaltExecution();
     }
 
-    void AddTicks(u64 ticks) override {}
-    u64 GetTicksRemaining() override { return 0x10000000000ULL; }
+    void AddTicks(u64 ticks) override {
+        ticks_remaining = ticks >= ticks_remaining ? 0 : ticks_remaining - ticks;
+    }
+    u64 GetTicksRemaining() override { return ticks_remaining; }
+
+    void notify_memory(u64 vaddr, usize size, u64 value, u32 access_type) {
+        if (mem_callback) {
+            mem_callback(vaddr, size, value, access_type, mem_user_data);
+        }
+    }
 
     khash_t(memory) *memory = nullptr;
     size_t num_page_table_entries = 0;
@@ -205,8 +580,11 @@ public:
     void* svc_user_data = nullptr;
     cb_mem_hook unmapped_mem_callback = nullptr;
     void* unmapped_mem_user_data = nullptr;
+    cb_mem_hook mem_callback = nullptr;
+    void* mem_user_data = nullptr;
     u32 tpidruro = 0;
     u32 tpidrurw = 0;
+    u64 ticks_remaining = 0x10000000000ULL;
 
     ~DynarmicCallbacks32() override = default;
 };
@@ -270,9 +648,48 @@ typedef struct dynarmic {
     DynarmicCallbacks32 *cb32;
     Dynarmic::A32::Jit *jit32;
     Dynarmic::ExclusiveMonitor *monitor;
+    std::deque<memory_page> page_records;
     std::shared_ptr<Dynarmic::A32::Coprocessor> coprocessors[16];
+    std::vector<std::pair<u64, u64>> mem_hook_ranges;
     u64 tpidrro_el0_val = 0;
 } *t_dynarmic;
+
+static inline size_t page_table_entries_for(dynarmic* dynarmic) {
+    return dynarmic->num_page_table_entries;
+}
+
+static inline bool has_page_table_entry(dynarmic* dynarmic, u64 vaddr) {
+    u64 idx = vaddr >> DYN_PAGE_BITS;
+    return dynarmic->page_table && idx < page_table_entries_for(dynarmic) && dynarmic->page_table[idx];
+}
+
+static inline bool page_has_mem_hook(dynarmic* dynarmic, u64 vaddr) {
+    const u64 page_begin = vaddr & ~DYN_PAGE_MASK;
+    const u64 page_end = page_begin | DYN_PAGE_MASK;
+    return std::any_of(
+        dynarmic->mem_hook_ranges.begin(),
+        dynarmic->mem_hook_ranges.end(),
+        [page_begin, page_end](const auto& range) {
+            return page_begin <= range.second && page_end >= range.first;
+        });
+}
+
+static inline void set_page_table_entry(dynarmic* dynarmic, u64 vaddr, void* ptr, int perms) {
+    u64 idx = vaddr >> DYN_PAGE_BITS;
+    if (dynarmic->page_table && idx < page_table_entries_for(dynarmic)) {
+        const uintptr_t attributes = static_cast<uintptr_t>(perms) & PAGE_TABLE_ATTRIBUTE_MASK;
+        dynarmic->page_table[idx] = page_has_mem_hook(dynarmic, vaddr) || attributes == 0
+            ? nullptr
+            : reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(ptr) - vaddr) | attributes);
+    }
+}
+
+static inline void clear_page_table_entry(dynarmic* dynarmic, u64 vaddr) {
+    u64 idx = vaddr >> DYN_PAGE_BITS;
+    if (dynarmic->page_table && idx < page_table_entries_for(dynarmic)) {
+        dynarmic->page_table[idx] = nullptr;
+    }
+}
 
 extern "C" {
 
@@ -300,8 +717,7 @@ FQL void** dynarmic_init_page_table() {
 }
 
 FQL dynarmic* dynarmic_new(u32 process_id, khash_t(memory) *memory, Dynarmic::ExclusiveMonitor *monitor, void **page_table, uint64_t jit_size, bool unsafe_optimizations) {
-    auto backend = (t_dynarmic) malloc(sizeof(struct dynarmic));
-    memset(backend, 0, sizeof(struct dynarmic));
+    auto backend = new struct dynarmic();
     backend->memory = memory;
     backend->monitor = monitor;
     backend->cb32 = nullptr;
@@ -334,14 +750,15 @@ FQL dynarmic* dynarmic_new(u32 process_id, khash_t(memory) *memory, Dynarmic::Ex
     config.define_unpredictable_behaviour = true;
     config.page_table = backend->page_table;
     config.page_table_address_space_bits = PAGE_TABLE_ADDRESS_SPACE_BITS;
+    config.page_table_pointer_mask_bits = PAGE_TABLE_POINTER_MASK_BITS;
+    config.page_table_readable_mask = PAGE_TABLE_READABLE;
+    config.page_table_writable_mask = PAGE_TABLE_WRITABLE;
     config.absolute_offset_page_table = true;
     config.detect_misaligned_access_via_page_table = 0;
     config.only_detect_misalignment_via_page_table_on_page_boundary = true;
     config.fastmem_pointer = std::nullopt;
     config.recompile_on_exclusive_fastmem_failure = true;
-    config.enable_cycle_counting = false;
-    config.optimizations &= ~(Dynarmic::OptimizationFlag::FastDispatch |
-                               Dynarmic::OptimizationFlag::ReturnStackBuffer);
+    config.enable_cycle_counting = true;
 
     backend->cb64 = callbacks;
     backend->jit64 = new Dynarmic::A64::Jit(config);
@@ -350,8 +767,7 @@ FQL dynarmic* dynarmic_new(u32 process_id, khash_t(memory) *memory, Dynarmic::Ex
 }
 
 FQL dynarmic* dynarmic_new_a32(u32 process_id, khash_t(memory) *memory, Dynarmic::ExclusiveMonitor *monitor, void **page_table, uint64_t jit_size, bool unsafe_optimizations, coprocessor_handler* handlers) {
-    auto backend = (t_dynarmic) malloc(sizeof(struct dynarmic));
-    memset(backend, 0, sizeof(struct dynarmic));
+    auto backend = new struct dynarmic();
     backend->memory = memory;
     backend->monitor = monitor;
     backend->cb64 = nullptr;
@@ -382,12 +798,15 @@ FQL dynarmic* dynarmic_new_a32(u32 process_id, khash_t(memory) *memory, Dynarmic
 
     config.define_unpredictable_behaviour = true;
     config.page_table = reinterpret_cast<std::array<std::uint8_t*, 1048576>*>(backend->page_table);
+    config.page_table_pointer_mask_bits = PAGE_TABLE_POINTER_MASK_BITS;
+    config.page_table_readable_mask = PAGE_TABLE_READABLE;
+    config.page_table_writable_mask = PAGE_TABLE_WRITABLE;
     config.absolute_offset_page_table = true;
     config.detect_misaligned_access_via_page_table = 0;
     config.only_detect_misalignment_via_page_table_on_page_boundary = true;
     config.fastmem_pointer = std::nullopt;
     config.recompile_on_exclusive_fastmem_failure = true;
-    config.enable_cycle_counting = false;
+    config.enable_cycle_counting = true;
 
     for (int i = 0; i < 16; i++) {
         auto cp = std::make_shared<RustCoprocessor>(i, callbacks);
@@ -414,7 +833,6 @@ FQL void dynarmic_destroy(dynarmic *dynarmic) {
         if(kh_exist(memory, k)) {
             t_memory_page page = kh_value(memory, k);
             if (!page->is_external) { munmap(page->addr, DYN_PAGE_SIZE); }
-            free(page);
         }
     }
     kh_destroy(memory, memory);
@@ -423,7 +841,7 @@ FQL void dynarmic_destroy(dynarmic *dynarmic) {
     if (dynarmic->jit32) delete dynarmic->jit32;
     if (dynarmic->cb32) delete dynarmic->cb32;
     delete dynarmic->monitor;
-    free(dynarmic);
+    delete dynarmic;
 }
 
 FQL void dynarmic_set_svc_callback(dynarmic *dynarmic, cb_call_svc cb, void* user_data) {
@@ -431,22 +849,84 @@ FQL void dynarmic_set_svc_callback(dynarmic *dynarmic, cb_call_svc cb, void* use
     if (dynarmic->cb32) { dynarmic->cb32->svc_callback = cb; dynarmic->cb32->svc_user_data = user_data; }
 }
 
+FQL void dynarmic_set_code_hook_query(dynarmic *dynarmic, cb_code_hook_query cb, void* user_data) {
+    if (dynarmic->cb64) {
+        dynarmic->cb64->code_hook_query = cb;
+        dynarmic->cb64->code_hook_user_data = user_data;
+    }
+}
+
 FQL void dynarmic_set_unmapped_mem_callback(dynarmic *dynarmic, cb_mem_hook cb, void* user_data) {
     if (dynarmic->cb64) { dynarmic->cb64->unmapped_mem_callback = cb; dynarmic->cb64->unmapped_mem_user_data = user_data; }
     if (dynarmic->cb32) { dynarmic->cb32->unmapped_mem_callback = cb; dynarmic->cb32->unmapped_mem_user_data = user_data; }
 }
 
+FQL void dynarmic_set_mem_callback(dynarmic *dynarmic, cb_mem_hook cb, void* user_data) {
+    if (dynarmic->cb64) { dynarmic->cb64->mem_callback = cb; dynarmic->cb64->mem_user_data = user_data; }
+    if (dynarmic->cb32) { dynarmic->cb32->mem_callback = cb; dynarmic->cb32->mem_user_data = user_data; }
+}
+
+FQL void dynarmic_clear_mem_callback(dynarmic *dynarmic) {
+    if (dynarmic->cb64) { dynarmic->cb64->mem_callback = nullptr; dynarmic->cb64->mem_user_data = nullptr; }
+    if (dynarmic->cb32) { dynarmic->cb32->mem_callback = nullptr; dynarmic->cb32->mem_user_data = nullptr; }
+}
+
+FQL int dynarmic_add_mem_hook_range(dynarmic *dynarmic, u64 begin, u64 end) {
+    if (!dynarmic || begin > end) return 1;
+    dynarmic->mem_hook_ranges.emplace_back(begin, end);
+
+    // Hooks can cover the entire guest address space. Only mapped pages have
+    // fast-path entries to invalidate; later mappings consult mem_hook_ranges.
+    khash_t(memory) *memory = dynarmic->memory;
+    const u64 first_page = begin & ~DYN_PAGE_MASK;
+    const u64 last_page = end & ~DYN_PAGE_MASK;
+    for (auto k = kh_begin(memory); k < kh_end(memory); ++k) {
+        if (!kh_exist(memory, k)) continue;
+        const u64 page_addr = kh_key(memory, k);
+        if (page_addr >= first_page && page_addr <= last_page) {
+            clear_page_table_entry(dynarmic, page_addr);
+        }
+    }
+    return 0;
+}
+
+FQL int dynarmic_remove_mem_hook_range(dynarmic *dynarmic, u64 begin, u64 end) {
+    if (!dynarmic || begin > end) return 1;
+
+    const auto range = std::find(
+        dynarmic->mem_hook_ranges.begin(),
+        dynarmic->mem_hook_ranges.end(),
+        std::make_pair(begin, end));
+    if (range == dynarmic->mem_hook_ranges.end()) return 2;
+    dynarmic->mem_hook_ranges.erase(range);
+
+    khash_t(memory) *memory = dynarmic->memory;
+    const u64 first_page = begin & ~DYN_PAGE_MASK;
+    const u64 last_page = end & ~DYN_PAGE_MASK;
+    for (auto k = kh_begin(memory); k < kh_end(memory); ++k) {
+        if (!kh_exist(memory, k)) continue;
+        const u64 page_addr = kh_key(memory, k);
+        if (page_addr >= first_page && page_addr <= last_page) {
+            t_memory_page page = kh_value(memory, k);
+            set_page_table_entry(dynarmic, page_addr, page->addr, page->perms);
+        }
+    }
+    return 0;
+}
+
 FQL int dynarmic_munmap(dynarmic* dynarmic, u64 address, u64 size) {
     khash_t(memory) *memory = dynarmic->memory;
     for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) {
-        u64 idx = vaddr >> DYN_PAGE_BITS;
         khiter_t k = kh_get(memory, memory, vaddr);
-        if(k == kh_end(memory)) return 3;
-        if(dynarmic->page_table && idx < (1ULL << (PAGE_TABLE_ADDRESS_SPACE_BITS - DYN_PAGE_BITS))) dynarmic->page_table[idx] = nullptr;
-        t_memory_page page = kh_value(memory, k);
-        if (!page->is_external) { munmap(page->addr, DYN_PAGE_SIZE); }
-        free(page);
-        kh_del(memory, memory, k);
+        bool mapped = has_page_table_entry(dynarmic, vaddr);
+        if(k != kh_end(memory)) {
+            t_memory_page page = kh_value(memory, k);
+            if (!page->is_external) { munmap(page->addr, DYN_PAGE_SIZE); }
+            kh_del(memory, memory, k);
+            mapped = true;
+        }
+        if(!mapped) return 3;
+        clear_page_table_entry(dynarmic, vaddr);
     }
     return 0;
 }
@@ -454,7 +934,9 @@ FQL int dynarmic_munmap(dynarmic* dynarmic, u64 address, u64 size) {
 FQL int dynarmic_mmap(dynarmic* dynarmic, u64 address, u64 size, int perms) {
     khash_t(memory) *memory = dynarmic->memory;
     int ret;
-    for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) { if(kh_get(memory, memory, vaddr) != kh_end(memory)) return 4; }
+    for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) {
+        if(kh_get(memory, memory, vaddr) != kh_end(memory) || has_page_table_entry(dynarmic, vaddr)) return 4;
+    }
     int prot = PROT_READ | PROT_WRITE;
     if (perms & 4) prot |= PROT_EXEC;
     void *block_addr = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -462,11 +944,10 @@ FQL int dynarmic_mmap(dynarmic* dynarmic, u64 address, u64 size, int perms) {
     madvise(block_addr, size, MADV_WILLNEED);
     char* current_ptr = (char*)block_addr;
     for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) {
-        u64 idx = vaddr >> DYN_PAGE_BITS;
-        if(dynarmic->page_table && idx < (1ULL << (PAGE_TABLE_ADDRESS_SPACE_BITS - DYN_PAGE_BITS))) { dynarmic->page_table[idx] = (void*)((uintptr_t)current_ptr - vaddr); }
+        set_page_table_entry(dynarmic, vaddr, current_ptr, perms);
         khiter_t k = kh_put(memory, memory, vaddr, &ret);
-        auto page = (t_memory_page) malloc(sizeof(struct memory_page));
-        page->addr = current_ptr; page->perms = perms; page->is_external = false; kh_value(memory, k) = page;
+        auto& page = dynarmic->page_records.emplace_back();
+        page.addr = current_ptr; page.perms = perms; page.is_external = false; kh_value(memory, k) = &page;
         current_ptr += DYN_PAGE_SIZE;
     }
     return 0;
@@ -476,13 +957,14 @@ FQL int dynarmic_mem_map_ptr(dynarmic* dynarmic, u64 address, u64 size, int perm
     khash_t(memory) *memory = dynarmic->memory;
     int ret;
     char* current_ptr = (char*)ptr;
-    for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) { if(kh_get(memory, memory, vaddr) != kh_end(memory)) return 4; }
     for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) {
-        u64 idx = vaddr >> DYN_PAGE_BITS;
-        if(dynarmic->page_table && idx < (1ULL << (PAGE_TABLE_ADDRESS_SPACE_BITS - DYN_PAGE_BITS))) { dynarmic->page_table[idx] = (void*)((uintptr_t)current_ptr - vaddr); }
+        if(kh_get(memory, memory, vaddr) != kh_end(memory) || has_page_table_entry(dynarmic, vaddr)) return 4;
+    }
+    for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) {
+        set_page_table_entry(dynarmic, vaddr, current_ptr, perms);
         khiter_t k = kh_put(memory, memory, vaddr, &ret);
-        auto page = (t_memory_page) malloc(sizeof(struct memory_page));
-        page->addr = current_ptr; page->perms = perms; page->is_external = true; kh_value(memory, k) = page;
+        auto& page = dynarmic->page_records.emplace_back();
+        page.addr = current_ptr; page.perms = perms; page.is_external = true; kh_value(memory, k) = &page;
         current_ptr += DYN_PAGE_SIZE;
     }
     return 0;
@@ -492,20 +974,27 @@ FQL int dynarmic_mem_protect(dynarmic* dynarmic, u64 address, u64 size, int perm
     khash_t(memory) *memory = dynarmic->memory;
     for(u64 vaddr = address; vaddr < address + size; vaddr += DYN_PAGE_SIZE) {
         khiter_t k = kh_get(memory, memory, vaddr);
-        if(k == kh_end(memory)) return 3;
+        if(k == kh_end(memory)) {
+            if(has_page_table_entry(dynarmic, vaddr)) continue;
+            return 3;
+        }
         t_memory_page page = kh_value(memory, k);
         page->perms = perms;
-        int prot = PROT_NONE;
-        if (perms & 1) prot |= PROT_READ;
-        if (perms & 2) prot |= PROT_WRITE;
-        if (perms & 4) prot |= PROT_EXEC;
-        mprotect(page->addr, DYN_PAGE_SIZE, prot);
+        set_page_table_entry(dynarmic, vaddr, page->addr, perms);
     }
+    if (dynarmic->jit64) dynarmic->jit64->InvalidateCacheRange(address, size);
+    if (dynarmic->jit32) dynarmic->jit32->InvalidateCacheRange(static_cast<u32>(address), size);
     return 0;
 }
 
 FQL int dynarmic_mem_write(dynarmic* dynarmic, u64 address, char* data, usize size) {
     khash_t(memory) *memory = dynarmic->memory;
+    const bool invalidate_code = write_overlaps_executable_page(
+            memory,
+            address,
+            size,
+            dynarmic->num_page_table_entries,
+            dynarmic->page_table);
     char *src = (char *)data;
     u64 vaddr_end = address + size;
     for(u64 vaddr = address & ~DYN_PAGE_MASK; vaddr < vaddr_end; vaddr += DYN_PAGE_SIZE) {
@@ -515,6 +1004,9 @@ FQL int dynarmic_mem_write(dynarmic* dynarmic, u64 address, char* data, usize si
         char *addr = get_memory_page(memory, vaddr, (1ULL << (PAGE_TABLE_ADDRESS_SPACE_BITS - DYN_PAGE_BITS)), dynarmic->page_table);
         if(addr == nullptr) return 1;
         memcpy(&addr[start], src, len); src += len;
+    }
+    if (invalidate_code) {
+        dynarmic_invalidate_cache_range(dynarmic, address, size);
     }
     return 0;
 }
@@ -532,6 +1024,17 @@ FQL int dynarmic_mem_read(dynarmic* dynarmic, u64 address, char* bytes, usize si
         memcpy(&bytes[dest], &addr[start], len); dest += len;
     }
     return 0;
+}
+
+FQL void dynarmic_invalidate_cache_range(dynarmic* dynarmic, u64 address, u64 size) {
+    if (size == 0) return;
+    if (dynarmic->jit64) dynarmic->jit64->InvalidateCacheRange(address, size);
+    if (dynarmic->jit32) dynarmic->jit32->InvalidateCacheRange(static_cast<u32>(address), size);
+}
+
+FQL void dynarmic_clear_cache(dynarmic* dynarmic) {
+    if (dynarmic->jit64) dynarmic->jit64->ClearCache();
+    if (dynarmic->jit32) dynarmic->jit32->ClearCache();
 }
 
 FQL u64 reg_read_pc(dynarmic* dynarmic) {
@@ -571,6 +1074,32 @@ FQL int reg_write_tpidr_el0(dynarmic* dynarmic, u64 value) { if (dynarmic->jit64
 FQL u64 reg_read_tpidr_el0(dynarmic* dynarmic) { return dynarmic->jit64 ? dynarmic->jit64->GetTPIDR_EL0() : 0; }
 FQL int reg_write_tpidrr0_el0(dynarmic* dynarmic, u64 value) { if (dynarmic->jit64) dynarmic->jit64->SetTPIDRRO_EL0(value); return 0; }
 FQL u64 reg_read_tpidrr0_el0(dynarmic* dynarmic) { return dynarmic->tpidrro_el0_val; }
+
+FQL int reg_write_vector(dynarmic* d, u64 index, u64* array) {
+    if (!d || !d->jit64 || !array || index >= 32) return -1;
+    d->jit64->SetVector(index, {array[0], array[1]});
+    return 0;
+}
+
+FQL int reg_read_vector(dynarmic* d, u64 index, u64* array) {
+    if (!d || !d->jit64 || !array || index >= 32) return -1;
+    const auto value = d->jit64->GetVector(index);
+    array[0] = value[0];
+    array[1] = value[1];
+    return 0;
+}
+
+FQL int reg_write_ext_reg(dynarmic* d, u64 index, u32 value) {
+    if (!d || !d->jit32 || index >= d->jit32->ExtRegs().size()) return -1;
+    d->jit32->ExtRegs()[index] = value;
+    return 0;
+}
+
+FQL int reg_read_ext_reg(dynarmic* d, u64 index, u32* value) {
+    if (!d || !d->jit32 || !value || index >= d->jit32->ExtRegs().size()) return -1;
+    *value = d->jit32->ExtRegs()[index];
+    return 0;
+}
 
 FQL int reg_write(dynarmic* d, u64 index, u64 value) { 
     if (d->jit64) {
@@ -618,11 +1147,35 @@ FQL u32 reg_read_cpsr(dynarmic* d) { return d->jit32 ? d->jit32->Cpsr() : 0; }
 FQL int reg_write_c13_c0_3(dynarmic* d, u32 value) { if (d->cb32) d->cb32->tpidruro = value; return 0; }
 FQL u32 reg_read_c13_c0_3(dynarmic* d) { return d->cb32 ? d->cb32->tpidruro : 0; }
 
-FQL int dynarmic_emu_start(dynarmic* d, u64 pc) {
-    if (d->jit64) { d->jit64->SetPC(pc); d->jit64->Run(); }
-    if (d->jit32) { reg_write_pc(d, pc); d->jit32->Run(); }
+FQL int dynarmic_emu_start(dynarmic* d, u64 pc, u64 count) {
+    const u64 budget = count == 0 ? 0x10000000000ULL : count;
+    if (d->jit64) {
+        d->cb64->ticks_remaining = budget;
+        d->jit64->SetPC(pc);
+        d->jit64->Run();
+    }
+    if (d->jit32) {
+        d->cb32->ticks_remaining = budget;
+        reg_write_pc(d, pc);
+        d->jit32->Run();
+    }
     return 0;
 }
+
+FQL int dynarmic_emu_step(dynarmic* d, u64 pc) {
+    if (d->jit64) {
+        d->jit64->SetPC(pc);
+        d->jit64->Step();
+        return 0;
+    }
+    if (d->jit32) {
+        reg_write_pc(d, pc);
+        d->jit32->Step();
+        return 0;
+    }
+    return 1;
+}
+
 FQL int dynarmic_emu_stop(dynarmic* d) { if (d->jit64) d->jit64->HaltExecution(); if (d->jit32) d->jit32->HaltExecution(); return 0; }
 
 FQL t_context64 dynarmic_context_alloc() { return (t_context64) malloc(sizeof(struct context64)); } 

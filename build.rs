@@ -170,6 +170,10 @@ fn cxx_runtime_lib() -> &'static str {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=vendor/CMakeLists.txt");
+    println!("cargo:rerun-if-changed=vendor/dynarmic");
+
     match pkg_config::Config::new()
         .atleast_version("2")
         .cargo_metadata(false)
