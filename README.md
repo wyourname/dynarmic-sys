@@ -23,8 +23,8 @@ AArch64 page-table coverage.
 
 - High-level safe(r) wrapper for ARM32 and ARM64 emulation.
 - Integrated C++ source (vendored) for easier building.
-- Support for custom memory mapping and protection.
-- Support for SVC and Unmapped memory callbacks.
+- Custom memory mapping, inline page-table read/write protection, and ranged memory/code hooks.
+- SVC, mapped/unmapped memory callbacks, single-step (`emu_step`), execution tick budgets, and A64/A32 SIMD/VFP register accessors.
 
 ### Usage
 
@@ -32,8 +32,12 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dynarmic-sys = { version = "0.1.3" }
+dynarmic-sys = { version = "0.2.0" }
 ```
+
+### Related Projects
+
+- **[droidemu-cpu](https://github.com/wyourname/droidemu-cpu)** ([crates.io](https://crates.io/crates/droidemu-cpu)) — A pure-Rust, 3-tier ARM32/Thumb + AArch64 CPU execution engine (fast interpreter + compiled IR + Cranelift JIT) by the same author. Requires no C++/CMake toolchain, supports fine-grained memory/code hooks, single-stepping, and cooperative preemption, and serves as a pure-Rust alternative to Dynarmic/Unicorn.
 
 ---
 
@@ -57,8 +61,8 @@ Windows `mman` shim 更新、`TPIDRRO_EL0` 读写支持、`emu_start` 溢出处�
 
 - 针对 ARM32 和 ARM64 模拟的高层安全封装。
 - 集成 C++ 源码（内置），简化编译流程。
-- 支持自定义内存映射与保护。
-- 支持 SVC 指令和未映射内存访问回调。
+- 支持自定义内存映射、页表内联读写权限检查以及范围化内存/代码 Hook。
+- 支持 SVC、已映射/未映射内存访问回调、单步执行（`emu_step`）、执行配额以及 A64/A32 SIMD/VFP 寄存器读写。
 
 ### 使用方法
 
@@ -66,8 +70,12 @@ Windows `mman` shim 更新、`TPIDRRO_EL0` 读写支持、`emu_start` 溢出处�
 
 ```toml
 [dependencies]
-dynarmic-sys = { version = "0.1.3" }
+dynarmic-sys = { version = "0.2.0" }
 ```
+
+### 同类型项目推荐
+
+- **[droidemu-cpu](https://github.com/wyourname/droidemu-cpu)**（[crates.io](https://crates.io/crates/droidemu-cpu)）— 同作者开发的纯 Rust 三层架构 ARM32/Thumb + AArch64 CPU 执行引擎（快速解释器 + 编译 IR + Cranelift JIT）。无需 C++/CMake 编译工具链，原生支持细粒度内存/代码 Hook、单步执行与协作式抢占，可作为 Dynarmic / Unicorn 的纯 Rust 替代方案。
 
 ---
 
